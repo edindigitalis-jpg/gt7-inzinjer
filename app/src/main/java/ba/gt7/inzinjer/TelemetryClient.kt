@@ -9,7 +9,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 
-enum class ConnState { STOPPED, SEARCHING, CONNECTED, NO_DATA }
+enum class ConnState { STOPPED, SEARCHING, CONNECTED, NO_DATA, ERROR }
 
 /**
  * Prima GT7 telemetriju preko UDP-a.
@@ -27,6 +27,8 @@ class TelemetryClient(private val onPacket: (GT7Packet) -> Unit) {
     private val _psAddress = MutableStateFlow<String?>(null)
     /** IP adresa konzole od koje stižu paketi (korisno kod automatske pretrage). */
     val psAddress: StateFlow<String?> = _psAddress
+    private val _error = MutableStateFlow("")
+    val error: StateFlow<String> = _error
 
     private var job: Job? = null
     private var socket: DatagramSocket? = null
@@ -36,14 +38,24 @@ class TelemetryClient(private val onPacket: (GT7Packet) -> Unit) {
         stop()
         _state.value = ConnState.SEARCHING
         job = scope.launch(Dispatchers.IO) {
-            val sock = DatagramSocket(null as java.net.SocketAddress?).apply {
-                reuseAddress = true
-                broadcast = true
-                soTimeout = 1000
-                bind(InetSocketAddress(RECEIVE_PORT))
+            val sock = try {
+                DatagramSocket(null as java.net.SocketAddress?).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    soTimeout = 1000
+                    bind(InetSocketAddress(RECEIVE_PORT))
+                }
+            } catch (e: Exception) {
+                _error.value = "Port $RECEIVE_PORT zauzet: ${e.message}"
+                _state.value = ConnState.ERROR
+                return@launch
             }
             socket = sock
-            var target: InetAddress = if (ip.isBlank()) InetAddress.getByName("255.255.255.255") else InetAddress.getByName(ip.trim())
+            var target: InetAddress = try {
+                InetAddress.getByName(if (ip.isBlank()) "255.255.255.255" else ip.trim())
+            } catch (e: Exception) {
+                _error.value = "Neispravna IP adresa"; _state.value = ConnState.ERROR; sock.close(); return@launch
+            }
             val hb = byteArrayOf('A'.code.toByte())
             var lastHeartbeat = 0L
             var lastPacketAt = 0L
@@ -63,13 +75,15 @@ class TelemetryClient(private val onPacket: (GT7Packet) -> Unit) {
                         if (target.isAnyBroadcast()) target = dp.address // pronađena konzola
                         _psAddress.value = dp.address.hostAddress
                         _state.value = ConnState.CONNECTED
-                        onPacket(pkt)
+                        try { onPacket(pkt) } catch (_: Exception) { }
                     } catch (_: SocketTimeoutException) {
                         if (lastPacketAt != 0L && System.currentTimeMillis() - lastPacketAt > 3000) {
                             _state.value = ConnState.NO_DATA
                         }
                     }
                 }
+            } catch (e: Exception) {
+                if (isActive) { _error.value = e.message ?: "Greška veze"; _state.value = ConnState.ERROR }
             } finally {
                 sock.close()
             }
